@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1
+
+### Patch Changes
+
+- 37c36a8: While serving (`quartz build --serve`), notes your filters don't publish (drafts, notes without `publish: true`, …) no longer get a social image when they change. A full build already skipped them; on a rebuild their image, with the note's title and description, was written to the output folder.
+- 97aada8: Generate social images concurrently instead of one at a time. The emitter yielded a single
+  promise per page, so each image was awaited before the next one started; a bounded pool now
+  lets satori's main-thread work overlap sharp's native encoding. Also reads the icon once per
+  build rather than once per page, hands `write` a buffer instead of a stream, and memoizes the
+  per-write `mkdir`.
+
 ## 1.2.0
 
 ### Minor Changes
