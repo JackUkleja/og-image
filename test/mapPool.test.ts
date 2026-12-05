@@ -73,4 +73,15 @@ describe("mapPool", () => {
 
     expect(unhandled).toEqual([]);
   });
+
+  it("rethrows a rejection with a falsy reason instead of yielding undefined", async () => {
+    await expect(
+      collect(
+        mapPool([0, 1], 2, async (n) => {
+          if (n === 0) throw undefined;
+          return n;
+        }),
+      ),
+    ).rejects.toBeUndefined();
+  });
 });

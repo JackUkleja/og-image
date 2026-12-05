@@ -60,8 +60,8 @@ export type SocialImageFileData = {
 const defaultHeaderWeight = [700];
 const defaultBodyWeight = [400];
 
-// the output dir is cleaned once per process, so a dir we've made stays made. holding the
-// promise rather than a flag keeps a concurrent write from racing a half-finished mkdir.
+// folders made in the output during this build. holding the promise rather than a flag keeps a
+// concurrent write from racing a half-finished mkdir. reset by resetBuildCaches().
 const ensuredDirs = new Map<string, Promise<string | undefined>>();
 
 const write = async (args: {
@@ -699,6 +699,12 @@ export async function loadAdditionalAsset(languageCode: string, segment: string)
 
 let iconBase64Promise: Promise<string | undefined> | undefined;
 
+/** Forgets the output folders made and the icon read: a full build starts from scratch. */
+function resetBuildCaches() {
+  ensuredDirs.clear();
+  iconBase64Promise = undefined;
+}
+
 function getIconBase64(): Promise<string | undefined> {
   iconBase64Promise ??= (async () => {
     const iconPath = joinSegments(QUARTZ, "static", "icon.png");
@@ -778,10 +784,11 @@ export async function* mapPool<T, R>(
     if (inFlight.size === 0) break;
 
     // every task settles into a value, so bailing out below can't orphan a rejected promise
-    const { idx, value, err } = await Promise.race(inFlight.values());
-    inFlight.delete(idx);
-    if (err) throw err;
-    yield value as R;
+    const settled = await Promise.race(inFlight.values());
+    inFlight.delete(settled.idx);
+    // `in`, not truthiness: a task may reject with a falsy reason
+    if ("err" in settled) throw settled.err;
+    yield settled.value as R;
   }
 }
 
@@ -880,6 +887,9 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         return;
       }
 
+      // a full build starts from a cleaned output folder, also when serving (the plugin module
+      // stays loaded across rebuilds), so forget the folders made and the icon read before
+      resetBuildCaches();
       const files = content
         .map(([_tree, vfile]) => vfile.data as QuartzPluginData)
         .filter((data) => userSocialImage(data.frontmatter) === undefined);
