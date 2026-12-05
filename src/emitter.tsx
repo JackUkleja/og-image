@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs/promises";
+import { availableParallelism } from "node:os";
 import type { Readable } from "node:stream";
 import { styleText } from "node:util";
 import satori, { type FontWeight, type SatoriOptions } from "satori";
@@ -59,6 +60,10 @@ export type SocialImageFileData = {
 const defaultHeaderWeight = [700];
 const defaultBodyWeight = [400];
 
+// folders made in the output during this build. holding the promise rather than a flag keeps a
+// concurrent write from racing a half-finished mkdir. reset by resetBuildCaches().
+const ensuredDirs = new Map<string, Promise<string | undefined>>();
+
 const write = async (args: {
   ctx: BuildCtx;
   content: string | Buffer | Readable;
@@ -67,7 +72,12 @@ const write = async (args: {
 }): Promise<FilePath> => {
   const pathToPage = joinSegments(args.ctx.argv.output, args.slug + args.ext) as FilePath;
   const dir = path.dirname(pathToPage);
-  await fs.mkdir(dir, { recursive: true });
+  let ensured = ensuredDirs.get(dir);
+  if (!ensured) {
+    ensured = fs.mkdir(dir, { recursive: true });
+    ensuredDirs.set(dir, ensured);
+  }
+  await ensured;
   await fs.writeFile(pathToPage, args.content);
   return pathToPage;
 };
@@ -687,20 +697,34 @@ export async function loadAdditionalAsset(languageCode: string, segment: string)
   return languageCode;
 }
 
+let iconBase64Promise: Promise<string | undefined> | undefined;
+
+/** Forgets the output folders made and the icon read: a full build starts from scratch. */
+function resetBuildCaches() {
+  ensuredDirs.clear();
+  iconBase64Promise = undefined;
+}
+
+function getIconBase64(): Promise<string | undefined> {
+  iconBase64Promise ??= (async () => {
+    const iconPath = joinSegments(QUARTZ, "static", "icon.png");
+    try {
+      const iconData = await fs.readFile(iconPath);
+      return `data:image/png;base64,${iconData.toString("base64")}`;
+    } catch {
+      console.warn(styleText("yellow", `Warning: Could not find icon at ${iconPath}`));
+      return undefined;
+    }
+  })();
+  return iconBase64Promise;
+}
+
 async function generateSocialImage(
   { cfg, description, fonts, title, fileData }: ImageOptions,
   userOpts: SocialImageOptions,
-): Promise<Readable> {
+): Promise<Buffer> {
   const { width, height } = userOpts;
-  const iconPath = joinSegments(QUARTZ, "static", "icon.png");
-  let iconBase64: string | undefined = undefined;
-
-  try {
-    const iconData = await fs.readFile(iconPath);
-    iconBase64 = `data:image/png;base64,${iconData.toString("base64")}`;
-  } catch {
-    console.warn(styleText("yellow", `Warning: Could not find icon at ${iconPath}`));
-  }
+  const iconBase64 = await getIconBase64();
 
   const imageComponent = userOpts.imageStructure({
     cfg,
@@ -719,7 +743,53 @@ async function generateSocialImage(
     loadAdditionalAsset,
   });
 
-  return sharp(Buffer.from(svg)).webp({ quality: 40 });
+  return sharp(Buffer.from(svg)).webp({ quality: 40 }).toBuffer();
+}
+
+// satori runs on the main thread but sharp encodes off it, so a small pool lets the two overlap
+const maxConcurrency = Math.max(1, Math.min(8, availableParallelism()));
+
+/**
+ * Runs `fn` over `items` with at most `limit` in flight, yielding results as they settle.
+ */
+export async function* mapPool<T, R>(
+  items: Iterable<T>,
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): AsyncGenerator<R> {
+  type Settled = { idx: number; value?: R; err?: unknown };
+  const inFlight = new Map<number, Promise<Settled>>();
+  const remaining = items[Symbol.iterator]();
+  let exhausted = false;
+  let next = 0;
+
+  while (!exhausted || inFlight.size > 0) {
+    while (!exhausted && inFlight.size < limit) {
+      const step = remaining.next();
+      if (step.done) {
+        exhausted = true;
+        break;
+      }
+
+      const idx = next++;
+      inFlight.set(
+        idx,
+        fn(step.value).then(
+          (value) => ({ idx, value }),
+          (err) => ({ idx, err }),
+        ),
+      );
+    }
+
+    if (inFlight.size === 0) break;
+
+    // every task settles into a value, so bailing out below can't orphan a rejected promise
+    const settled = await Promise.race(inFlight.values());
+    inFlight.delete(settled.idx);
+    // `in`, not truthiness: a task may reject with a falsy reason
+    if ("err" in settled) throw settled.err;
+    yield settled.value as R;
+  }
 }
 
 /**
@@ -750,7 +820,7 @@ async function processOgImage(
   const title = (frontmatter?.title ?? fullOptions.defaultTitle ?? "") + titleSuffix;
   const description = resolveDescription(fileData as SocialImageFileData, fullOptions);
 
-  const stream = await generateSocialImage(
+  const image = await generateSocialImage(
     {
       title,
       description,
@@ -763,7 +833,7 @@ async function processOgImage(
 
   return write({
     ctx,
-    content: stream,
+    content: image,
     slug: `${slug}-og-image` as FullSlug,
     ext: ".webp",
   });
@@ -817,11 +887,16 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         return;
       }
 
-      for (const [_tree, vfile] of content) {
-        const data = vfile.data as QuartzPluginData;
-        if (userSocialImage(data.frontmatter) !== undefined) continue;
-        yield processOgImage(ctx, data, fonts, fullOptions);
-      }
+      // a full build starts from a cleaned output folder, also when serving (the plugin module
+      // stays loaded across rebuilds), so forget the folders made and the icon read before
+      resetBuildCaches();
+      const files = content
+        .map(([_tree, vfile]) => vfile.data as QuartzPluginData)
+        .filter((data) => userSocialImage(data.frontmatter) === undefined);
+
+      yield* mapPool(files, maxConcurrency, (data) =>
+        processOgImage(ctx, data, fonts, fullOptions),
+      );
     },
     async *partialEmit(ctx, content, _resources, changeEvents) {
       const cfg = ctx.cfg.configuration;
@@ -834,10 +909,13 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         return;
       }
 
-      for (const data of changedPublishedFiles(content, changeEvents)) {
-        if (userSocialImage(data.frontmatter) !== undefined) continue;
-        yield processOgImage(ctx, data, fonts, fullOptions);
-      }
+      const files = changedPublishedFiles(content, changeEvents).filter(
+        (data) => userSocialImage(data.frontmatter) === undefined,
+      );
+
+      yield* mapPool(files, maxConcurrency, (data) =>
+        processOgImage(ctx, data, fonts, fullOptions),
+      );
     },
     externalResources: (ctx) => {
       if (!ctx.cfg.configuration.baseUrl) {
