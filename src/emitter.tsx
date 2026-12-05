@@ -117,56 +117,22 @@ export function userSocialImage(frontmatter: { socialImage?: unknown } | undefin
 }
 
 /**
- * One row per output format. A new format (for example PNG) is a new entry:
- * extension, MIME type, optional alias extensions, and the Sharp encoder.
- * Call sites only look up the selected row.
+ * The formats `imageFormat` can be: the generated file's extension and its Sharp encoder. A new
+ * format (for example PNG) is a new entry; the meta tags' media type follows from the extension.
  */
 export const OG_IMAGE_FORMATS = {
-  webp: {
-    ext: ".webp",
-    mime: "image/webp",
-    aliases: [] as const,
-    encode: (image: Sharp) => image.webp({ quality: 40 }),
-  },
-  jpeg: {
-    ext: ".jpg",
-    mime: "image/jpeg",
-    aliases: ["jpeg"] as const,
-    encode: (image: Sharp) => image.jpeg({ quality: 85 }),
-  },
-} satisfies Record<
-  string,
-  {
-    ext: `.${string}`;
-    mime: `image/${string}`;
-    aliases: readonly string[];
-    encode: (image: Sharp) => Sharp;
-  }
->;
+  webp: { ext: ".webp", encode: (image: Sharp) => image.webp({ quality: 40 }) },
+  jpeg: { ext: ".jpg", encode: (image: Sharp) => image.jpeg({ quality: 85 }) },
+} satisfies Record<string, { ext: `.${string}`; encode: (image: Sharp) => Sharp }>;
 
 export type OgImageFormat = keyof typeof OG_IMAGE_FORMATS;
 
-const MIME_BY_EXTENSION: Record<string, string> = {};
-for (const format of Object.values(OG_IMAGE_FORMATS)) {
-  MIME_BY_EXTENSION[format.ext.slice(1)] = format.mime;
-  for (const alias of format.aliases) {
-    MIME_BY_EXTENSION[alias] = format.mime;
-  }
-}
-
-/** The registry row for `format`, or WebP when the value is missing or unknown. */
+/** The entry for `format`, or WebP when the value is missing or unknown. */
 export function ogImageOutput(format: string | undefined) {
   if (format && Object.hasOwn(OG_IMAGE_FORMATS, format)) {
     return OG_IMAGE_FORMATS[format as OgImageFormat];
   }
   return OG_IMAGE_FORMATS.webp;
-}
-
-/** MIME type for a generated or user-supplied image URL. Unknown extensions stay `image/<ext>`. */
-export function ogImageMimeType(imagePath: string): string {
-  const ext = getFileExtension(imagePath);
-  if (ext && MIME_BY_EXTENSION[ext]) return MIME_BY_EXTENSION[ext];
-  return `image/${ext ?? "png"}`;
 }
 
 function isAbsoluteURL(url: string): boolean {
@@ -510,7 +476,7 @@ export type SocialImageOptions = {
    * Encoded file written for each page. Default `"webp"`. Use `"jpeg"` for crawlers
    * (such as Facebook) that do not accept WebP in `og:image`.
    */
-  imageFormat: OgImageFormat;
+  imageFormat?: OgImageFormat;
   readingTimeText?: (minutes: number) => string;
   imageStructure: (
     options: ImageOptions & {
@@ -802,7 +768,9 @@ async function generateSocialImage(
     loadAdditionalAsset,
   });
 
-  return ogImageOutput(userOpts.imageFormat).encode(sharp(Buffer.from(svg))).toBuffer();
+  return ogImageOutput(userOpts.imageFormat)
+    .encode(sharp(Buffer.from(svg)))
+    .toBuffer();
 }
 
 // satori runs on the main thread but sharp encodes off it, so a small pool lets the two overlap
