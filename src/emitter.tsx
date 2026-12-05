@@ -6,6 +6,8 @@ import satori, { type FontWeight, type SatoriOptions } from "satori";
 import sharp from "sharp";
 import readingTime from "reading-time";
 import type {
+  ChangeEvent,
+  ProcessedContent,
   QuartzEmitterPlugin,
   BuildCtx,
   FilePath,
@@ -767,6 +769,25 @@ async function processOgImage(
   });
 }
 
+/**
+ * The files of the change events (while serving) to make images for: added or changed, and
+ * published. `content` is what the filters publish; the events also carry the notes they removed
+ * (drafts, …), which get no image, as in a full build.
+ */
+export function changedPublishedFiles(
+  content: ProcessedContent[],
+  changeEvents: ChangeEvent[],
+): QuartzPluginData[] {
+  const published = new Set(content.map(([, file]) => file.data.slug));
+  return changeEvents.flatMap((changeEvent) =>
+    changeEvent.file &&
+    (changeEvent.type === "add" || changeEvent.type === "change") &&
+    published.has(changeEvent.file.data.slug)
+      ? [changeEvent.file.data as QuartzPluginData]
+      : [],
+  );
+}
+
 export const CustomOgImagesEmitterName = "CustomOgImages";
 export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = (userOpts) => {
   const fullOptions = { ...defaultOptions, ...userOpts };
@@ -802,7 +823,7 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         yield processOgImage(ctx, data, fonts, fullOptions);
       }
     },
-    async *partialEmit(ctx, _content, _resources, changeEvents) {
+    async *partialEmit(ctx, content, _resources, changeEvents) {
       const cfg = ctx.cfg.configuration;
       const theme = cfg.theme as Theme;
       const headerFont = theme.typography.header;
@@ -813,13 +834,9 @@ export const CustomOgImages: QuartzEmitterPlugin<Partial<SocialImageOptions>> = 
         return;
       }
 
-      for (const changeEvent of changeEvents) {
-        if (!changeEvent.file) continue;
-        const data = changeEvent.file.data as QuartzPluginData;
+      for (const data of changedPublishedFiles(content, changeEvents)) {
         if (userSocialImage(data.frontmatter) !== undefined) continue;
-        if (changeEvent.type === "add" || changeEvent.type === "change") {
-          yield processOgImage(ctx, data, fonts, fullOptions);
-        }
+        yield processOgImage(ctx, data, fonts, fullOptions);
       }
     },
     externalResources: (ctx) => {
